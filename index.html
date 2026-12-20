@@ -119,6 +119,12 @@
   #character { justify-content: flex-start !important; overflow-y: auto !important; padding: 64px 16px 32px !important; box-sizing: border-box; }
   #character h2 { margin-top: 0 !important; }
   #menu .menuBtn { width: 30vw !important; max-width: 150px; min-width: 0 !important; font-size: 8px !important; padding: 12px 0 !important; margin: 6px 4px !important; }
+  #chat { position: fixed; top: 64px; left: 8px; width: min(260px, 62vw); z-index: 9; font: 11px sans-serif; color: #fff; }
+  #chat[hidden] { display: none; }
+  #chatLog { max-height: 110px; overflow-y: auto; background: rgba(0,0,0,0.4); padding: 4px 6px; margin-bottom: 4px; }
+  #chatRow { display: flex; gap: 4px; }
+  #chatIn { flex: 1; font: 11px sans-serif; padding: 4px; border: 2px solid #0b0618; background: #fff; color: #000; }
+  #chatSend { font: 11px sans-serif; padding: 4px 8px; border: 2px solid #0b0618; background: #3a2a6b; color: #fff; }
 </style>
 </head>
 <body>
@@ -190,6 +196,10 @@
 <div class="joy" id="joyR"><div class="knob" id="kR"></div>ПРАВАЯ</div>
 <div id="combo" style="position:fixed; top:24px; left:0; right:0; text-align:center; color:#ffd24a; font:900 28px sans-serif; text-shadow:0 3px 8px rgba(0,0,0,0.6); pointer-events:none;"></div>
 <div id="msg" style="position:fixed; top:40%; left:0; right:0; text-align:center; color:#ff5a1f; font:900 36px sans-serif; text-shadow:0 4px 12px rgba(0,0,0,0.7); pointer-events:none; opacity:0; transition:opacity .3s;"></div>
+<div id="chat" hidden>
+  <div id="chatLog"></div>
+  <div id="chatRow"><input id="chatIn" maxlength="120" placeholder="Сообщение..."><button id="chatSend">OK</button></div>
+</div>
 <div id="hintL">ЛЕВАЯ РУКА</div>
 <div id="hintR">ПРАВАЯ РУКА</div>
 
@@ -709,12 +719,12 @@ document.getElementById("monsterBtn").addEventListener("click", () => {
 });
 
 // ---------- Мультиплеер ----------
-// Сюда вставь адрес своего сервера на Render, с wss:// вместо https://
 const SERVER_URL = "wss://gorilla-server-h3xx.onrender.com";
-let mpWs = null, mpMode = false, mpLastSend = 0;
-const remotes = new Map();   // id -> { g, x, y, z, yaw, tx, ty, tz, tyaw }
+let mpWs = null, mpMode = false, mpLastSend = 0, mpId = null;
+let myMonster = false, mpCatchCool = 0;
+const remotes = new Map();   // id -> объект игрока
 
-function makeRemote(hex) {
+function makeRemote(hex, name) {
   const g = new THREE.Group();
   const mat = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.9 });
   const torso = new THREE.Mesh(new THREE.SphereGeometry(0.7, 16, 12), mat);
@@ -724,13 +734,23 @@ function makeRemote(hex) {
   head.position.y = 2.0;
   g.add(torso, head);
   scene.add(g);
-  return g;
+  return { g, mat, name: name || "Горила", monster: false, x: 0, y: 0, z: 0, yaw: 0, tx: 0, ty: 0, tz: 0, tyaw: 0 };
 }
 
-function addRemote(id, color) {
-  if (remotes.has(id)) return;
-  const g = makeRemote(color || 0x1a1a1c);
-  remotes.set(id, { g, x: 0, y: 0, z: 0, yaw: 0, tx: 0, ty: 0, tz: 0, tyaw: 0 });
+function addRemote(id, color, name) {
+  if (remotes.has(id)) {
+    const r = remotes.get(id);
+    if (name) r.name = name;
+    return r;
+  }
+  const r = makeRemote(color || 0x1a1a1c, name);
+  remotes.set(id, r);
+  return r;
+}
+
+function setRemoteMonster(r, on) {
+  r.monster = on;
+  r.g.traverse(o => { if (o.isMesh) o.material = on ? lavaMat : r.mat; });
 }
 
 function removeRemote(id) {
@@ -742,28 +762,50 @@ function mpSend(obj) {
   if (mpWs && mpWs.readyState === 1) mpWs.send(JSON.stringify(obj));
 }
 
+function appendChat(name, text) {
+  const log = document.getElementById("chatLog");
+  const row = document.createElement("div");
+  const b = document.createElement("b");
+  b.textContent = name + ": ";
+  row.appendChild(b);
+  row.appendChild(document.createTextNode(text));
+  log.appendChild(row);
+  while (log.children.length > 30) log.removeChild(log.firstChild);
+  log.scrollTop = log.scrollHeight;
+}
+
 function mpStart(m) {
   mpMode = true;
   monsterMode = false;
   started = true;
   document.getElementById("menu").classList.add("hidden");
+  document.getElementById("chat").hidden = false;
   ensureAudio();
-  showMsg("КОМНАТА " + m.code);
+  showMsg(m.monsterRoom ? "РЕЖИМ МОНСТР" : "КОМНАТА " + m.code);
 }
 
 function handleMp(m) {
   if (m.type === "error") return alert(m.text);
   if (m.type === "joined") {
+    mpId = m.id;
     mpStart(m);
-    for (const id of m.players) addRemote(id);
+    for (const p of m.players) addRemote(p.id, p.color, p.name);
   } else if (m.type === "joined_player") {
-    addRemote(m.id, m.color);
+    addRemote(m.id, m.color, m.name);
   } else if (m.type === "left") {
     removeRemote(m.id);
   } else if (m.type === "state") {
-    addRemote(m.id, m.color);
-    const r = remotes.get(m.id);
+    const r = addRemote(m.id, m.color);
     r.tx = m.x; r.ty = m.y; r.tz = m.z; r.tyaw = m.yaw;
+  } else if (m.type === "role") {
+    if (m.id === mpId) {
+      myMonster = m.monster;
+      showMsg(myMonster ? "ТЫ МОНСТР, ДОГОНИ!" : "ТЫ ЧЕЛОВЕК, БЕГИ!");
+    } else {
+      setRemoteMonster(addRemote(m.id), m.monster);
+    }
+  } else if (m.type === "chat") {
+    appendChat(m.name, m.text);
   }
 }
 
@@ -771,23 +813,39 @@ function mpConnect(onOpen) {
   mpWs = new WebSocket(SERVER_URL);
   mpWs.onopen = onOpen;
   mpWs.onmessage = e => handleMp(JSON.parse(e.data));
-  mpWs.onerror = () => alert("Не удалось подключиться к серверу. Проверь адрес SERVER_URL.");
+  mpWs.onerror = () => alert("Не удалось подключиться к серверу. Попробуй через минуту, сервер просыпается.");
 }
 
+function sendChat() {
+  const inp = document.getElementById("chatIn");
+  const t = inp.value.trim();
+  if (!t) return;
+  mpSend({ type: "chat", text: t });
+  inp.value = "";
+}
+document.getElementById("chatSend").addEventListener("click", sendChat);
+document.getElementById("chatIn").addEventListener("keydown", e => {
+  if (e.key === "Enter") sendChat();
+  e.stopPropagation();
+});
+
 document.getElementById("mpBtn").addEventListener("click", () => {
-  const choice = prompt("1 — публичная комната\n2 — создать приватную (с паролем)\n3 — войти по коду", "1");
+  const choice = prompt("1 — публичная комната\n2 — создать приватную (с паролем)\n3 — войти по коду\n4 — режим МОНСТР", "1");
   if (!choice) return;
   mpConnect(() => {
+    const name = "Горила";
     if (choice === "1") {
-      mpSend({ type: "join", code: "PUBLIC", name: "Горила", color: myColor });
+      mpSend({ type: "join", code: "PUBLIC", name, color: myColor });
+    } else if (choice === "4") {
+      mpSend({ type: "join", code: "MONSTER", name, color: myColor });
     } else if (choice === "2") {
       const p = prompt("Пароль для комнаты");
       if (!p) return mpWs.close();
-      mpSend({ type: "create", password: p, name: "Горила", color: myColor });
+      mpSend({ type: "create", password: p, name, color: myColor });
     } else {
       const code = (prompt("Код комнаты") || "").toUpperCase();
       const p = prompt("Пароль (если пароля нет, оставь пусто)") || "";
-      mpSend({ type: "join", code, password: p, name: "Горила", color: myColor });
+      mpSend({ type: "join", code, password: p, name, color: myColor });
     }
   });
 });
@@ -1150,7 +1208,7 @@ document.getElementById("fov").addEventListener("input", e => {
 let lookId = null;
 let lastX = 0, lastY = 0;
 window.addEventListener("pointerdown", e => {
-  if (!started || e.target.closest(".joy") || e.target.closest("#menu")) return;
+  if (!started || e.target.closest(".joy") || e.target.closest("#menu") || e.target.closest("#chat")) return;
   if (lookId !== null) return;
   lookId = e.pointerId;
   lastX = e.clientX;
@@ -1328,6 +1386,16 @@ function update(dt) {
   updateMonster(dt);
 
   if (mpMode) {
+    if (myMonster && mpCatchCool <= 0) {
+      for (const [id, r] of remotes) {
+        if (Math.hypot(r.x - pos.x, r.z - pos.z) < 1.1 && Math.abs(r.y - pos.y) < 2) {
+          mpSend({ type: "caught", id });
+          mpCatchCool = 1.5;
+          break;
+        }
+      }
+    }
+    if (mpCatchCool > 0) mpCatchCool -= dt;
     if (gameTime - mpLastSend > 0.1) {
       mpLastSend = gameTime;
       mpSend({ type: "state", x: pos.x, y: pos.y, z: pos.z, yaw });
