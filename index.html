@@ -708,8 +708,88 @@ document.getElementById("monsterBtn").addEventListener("click", () => {
   showMsg("БЕГИ!");
 });
 
+// ---------- Мультиплеер ----------
+// Сюда вставь адрес своего сервера на Render, с wss:// вместо https://
+const SERVER_URL = "wss://gorilla-server-h3xx.onrender.com";
+let mpWs = null, mpMode = false, mpLastSend = 0;
+const remotes = new Map();   // id -> { g, x, y, z, yaw, tx, ty, tz, tyaw }
+
+function makeRemote(hex) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.9 });
+  const torso = new THREE.Mesh(new THREE.SphereGeometry(0.7, 16, 12), mat);
+  torso.scale.set(1, 1.1, 0.85);
+  torso.position.y = 1.0;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.42, 16, 12), mat);
+  head.position.y = 2.0;
+  g.add(torso, head);
+  scene.add(g);
+  return g;
+}
+
+function addRemote(id, color) {
+  if (remotes.has(id)) return;
+  const g = makeRemote(color || 0x1a1a1c);
+  remotes.set(id, { g, x: 0, y: 0, z: 0, yaw: 0, tx: 0, ty: 0, tz: 0, tyaw: 0 });
+}
+
+function removeRemote(id) {
+  const r = remotes.get(id);
+  if (r) { scene.remove(r.g); remotes.delete(id); }
+}
+
+function mpSend(obj) {
+  if (mpWs && mpWs.readyState === 1) mpWs.send(JSON.stringify(obj));
+}
+
+function mpStart(m) {
+  mpMode = true;
+  monsterMode = false;
+  started = true;
+  document.getElementById("menu").classList.add("hidden");
+  ensureAudio();
+  showMsg("КОМНАТА " + m.code);
+}
+
+function handleMp(m) {
+  if (m.type === "error") return alert(m.text);
+  if (m.type === "joined") {
+    mpStart(m);
+    for (const id of m.players) addRemote(id);
+  } else if (m.type === "joined_player") {
+    addRemote(m.id, m.color);
+  } else if (m.type === "left") {
+    removeRemote(m.id);
+  } else if (m.type === "state") {
+    addRemote(m.id, m.color);
+    const r = remotes.get(m.id);
+    r.tx = m.x; r.ty = m.y; r.tz = m.z; r.tyaw = m.yaw;
+  }
+}
+
+function mpConnect(onOpen) {
+  mpWs = new WebSocket(SERVER_URL);
+  mpWs.onopen = onOpen;
+  mpWs.onmessage = e => handleMp(JSON.parse(e.data));
+  mpWs.onerror = () => alert("Не удалось подключиться к серверу. Проверь адрес SERVER_URL.");
+}
+
 document.getElementById("mpBtn").addEventListener("click", () => {
-  alert("Мультиплеер ещё в разработке. Сначала нужен сервер.");
+  const choice = prompt("1 — публичная комната\n2 — создать приватную (с паролем)\n3 — войти по коду", "1");
+  if (!choice) return;
+  mpConnect(() => {
+    if (choice === "1") {
+      mpSend({ type: "join", code: "PUBLIC", name: "Горила", color: myColor });
+    } else if (choice === "2") {
+      const p = prompt("Пароль для комнаты");
+      if (!p) return mpWs.close();
+      mpSend({ type: "create", password: p, name: "Горила", color: myColor });
+    } else {
+      const code = (prompt("Код комнаты") || "").toUpperCase();
+      const p = prompt("Пароль (если пароля нет, оставь пусто)") || "";
+      mpSend({ type: "join", code, password: p, name: "Горила", color: myColor });
+    }
+  });
 });
 
 let started = false;
@@ -769,7 +849,9 @@ document.getElementById("vol").addEventListener("input", e => {
 });
 // ---------- Персонаж ----------
 // Общий цвет гориллы: применяется к превью и к рукам в игре
+let myColor = 0x1a1a1c;
 function applyColor(hex) {
+  myColor = hex;
   armMat.color.setHex(hex);
   handMat.color.setHex(hex);
   handMat.color.multiplyScalar(0.7);   // кисти чуть темнее предплечий
@@ -1244,6 +1326,22 @@ function update(dt) {
   updateCamera();
   updateArms(touching, dt);
   updateMonster(dt);
+
+  if (mpMode) {
+    if (gameTime - mpLastSend > 0.1) {
+      mpLastSend = gameTime;
+      mpSend({ type: "state", x: pos.x, y: pos.y, z: pos.z, yaw });
+    }
+    const k = Math.min(1, dt * 10);
+    for (const r of remotes.values()) {
+      r.x += (r.tx - r.x) * k;
+      r.y += (r.ty - r.y) * k;
+      r.z += (r.tz - r.z) * k;
+      r.yaw += (r.tyaw - r.yaw) * k;
+      r.g.position.set(r.x, r.y, r.z);
+      r.g.rotation.y = r.yaw;
+    }
+  }
   const comboEl = document.getElementById("combo");
   comboEl.textContent = combo > 1 ? "КОМБО x" + combo : "";
   // Комбо сгорает, если давно не толкались
